@@ -3,6 +3,7 @@
 #import "RPAudioCache.h"
 #import "SRWebSocket.h"
 #import <TargetConditionals.h>
+#include <errno.h>
 static NSString *const token=@"6A5AA1D4EAFF4E9FB37E23D68491D6F4";
 static NSUInteger requestCount=0;
 NSUInteger RPNetworkSynthesisCount(void){return requestCount;}
@@ -22,28 +23,66 @@ NSString *RPXMLEscape(NSString *text){
  for(NSArray *p in @[@[@"&",@"&amp;"],@[@"<",@"&lt;"],@[@">",@"&gt;"],@[@"\"",@"&quot;"],@[@"'",@"&apos;"]])[s replaceOccurrencesOfString:p[0] withString:p[1] options:0 range:NSMakeRange(0,s.length)];return s;
 }
 static NSError *RPSpeechError(NSString *s){return [NSError errorWithDomain:@"ReaderPlusSpeech" code:1 userInfo:@{NSLocalizedDescriptionKey:s}];}
+static BOOL RPTransientSpeechError(NSError *error){
+ // SocketRocket can wrap a stream/POSIX error. Never retry certificate,
+ // authentication, malformed-response or other permanent failures.
+ for(NSUInteger depth=0;error&&depth<5;depth++,error=error.userInfo[NSUnderlyingErrorKey]){
+  if([error.domain isEqual:SRWebSocketErrorDomain]&&error.userInfo[SRHTTPResponseErrorKey])return NO;
+  if([error.domain isEqual:NSURLErrorDomain]&&(error.code==NSURLErrorCancelled||error.code==NSURLErrorUserAuthenticationRequired||error.code==NSURLErrorUserCancelledAuthentication||(error.code<=NSURLErrorSecureConnectionFailed&&error.code>=NSURLErrorClientCertificateRequired)))return NO;
+  if([error.domain isEqual:NSPOSIXErrorDomain]){
+   switch(error.code){case ECONNRESET:case ECONNABORTED:case EPIPE:case ETIMEDOUT:case ENETDOWN:case ENETUNREACH:case EHOSTUNREACH:case ECONNREFUSED:return YES;}
+  }
+  if([error.domain isEqual:NSURLErrorDomain]){
+   switch(error.code){case NSURLErrorTimedOut:case NSURLErrorNetworkConnectionLost:case NSURLErrorNotConnectedToInternet:case NSURLErrorCannotConnectToHost:case NSURLErrorCannotFindHost:case NSURLErrorDNSLookupFailed:return YES;}
+  }
+ }
+ return NO;
+}
 @interface ReaderPlusSpeechConnection()<SRWebSocketDelegate>
 @property(nonatomic,strong)SRWebSocket *socket;
 @property(nonatomic,strong)NSTimer *timer;
 @property(nonatomic,strong)NSMutableData *audio;
 @property(nonatomic,copy)NSString *text,*voice,*locale;
 @property(nonatomic)NSInteger rate;
+@property(nonatomic)NSUInteger attempt;
 @property(nonatomic,copy)void(^completion)(NSData*,NSError*);
 @end
 @implementation ReaderPlusSpeechConnection
 -(void)synthesize:(NSString*)text voice:(NSString*)voice locale:(NSString*)locale rate:(NSInteger)rate completion:(void(^)(NSData*,NSError*))completion{
+ [self cancel];self.completion=completion;self.text=text;self.voice=voice;self.locale=locale;self.rate=MAX(-50,MIN(100,rate));self.attempt=0;
+ [self beginAttempt];
+}
+-(SRWebSocket*)socketWithRequest:(NSURLRequest*)request{return [[SRWebSocket alloc]initWithURLRequest:request];}
+-(NSTimeInterval)retryDelay{return (NSTimeInterval)self.attempt;}
+-(void)beginAttempt{
+ if(!self.completion)return;
+ self.attempt++;
  requestCount++;
- [self cancel];self.completion=completion;self.text=text;self.voice=voice;self.locale=locale;self.rate=MAX(-50,MIN(100,rate));self.audio=[NSMutableData data];
+ self.audio=[NSMutableData data];
  char gec[82];rp_gec_v2((int64_t)[NSDate date].timeIntervalSince1970,gec);
  NSString *url=[NSString stringWithFormat:@"wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=%@&Sec-MS-GEC=%s&Sec-MS-GEC-Version=2-143.0.3650.75&ConnectionId=%@",token,gec,[[NSUUID UUID].UUIDString stringByReplacingOccurrencesOfString:@"-" withString:@""]];
  NSMutableURLRequest *request=[NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];request.timeoutInterval=35;
  [request setValue:agent forHTTPHeaderField:@"User-Agent"];[request setValue:@"chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold" forHTTPHeaderField:@"Origin"];
  [request setValue:[NSString stringWithFormat:@"muid=%@;",[[NSUUID UUID].UUIDString stringByReplacingOccurrencesOfString:@"-" withString:@""]] forHTTPHeaderField:@"Cookie"];
- self.socket=[[SRWebSocket alloc]initWithURLRequest:request];self.socket.delegate=self;
- self.timer=[NSTimer scheduledTimerWithTimeInterval:40 target:self selector:@selector(timedOut) userInfo:nil repeats:NO];[self.socket open];
+ self.socket=[self socketWithRequest:request];self.socket.delegate=self;
+ self.timer=[NSTimer scheduledTimerWithTimeInterval:40 target:self selector:@selector(timedOut:) userInfo:nil repeats:NO];[self.socket open];
 }
--(void)timedOut{[self finish:nil error:RPSpeechError(@"语音请求超时，请检查网络或选择系统语音。")];}
--(void)cancel{[self.timer invalidate];self.timer=nil;self.socket.delegate=nil;[self.socket close];self.socket=nil;self.completion=nil;self.audio=nil;}
+-(void)closeAttempt{[self.timer invalidate];self.timer=nil;self.socket.delegate=nil;[self.socket close];self.socket=nil;self.audio=nil;}
+-(void)timedOut:(NSTimer*)timer{if(timer==self.timer)[self connectionFailed:[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorTimedOut userInfo:nil] retryable:YES];}
+-(void)retry:(NSTimer*)timer{if(timer!=self.timer||!self.completion)return;self.timer=nil;[self beginAttempt];}
+-(void)connectionFailed:(NSError*)error retryable:(BOOL)retryable{
+ if(!self.completion)return;
+ [self closeAttempt];
+ if(retryable&&self.attempt<3){
+  // Retry the same paragraph from scratch; partial MP3 data must never be
+  // played, cached, or joined to audio from a new connection.
+  self.timer=[NSTimer scheduledTimerWithTimeInterval:[self retryDelay] target:self selector:@selector(retry:) userInfo:nil repeats:NO];
+  return;
+ }
+ if(retryable)error=[NSError errorWithDomain:@"ReaderPlusSpeech" code:2 userInfo:@{NSLocalizedDescriptionKey:@"朗读连接中断，自动重连两次仍未恢复。请检查网络后点播放，将从当前段落继续。",NSUnderlyingErrorKey:error}];
+ [self finish:nil error:error];
+}
+-(void)cancel{[self closeAttempt];self.completion=nil;self.text=nil;self.voice=nil;self.locale=nil;}
 -(void)finish:(NSData*)audio error:(NSError*)error{void(^done)(NSData*,NSError*)=self.completion;[self cancel];if(done)done(audio,error);}
 -(void)webSocketDidOpen:(SRWebSocket*)socket{
  if(socket!=self.socket)return;
@@ -52,7 +91,7 @@ static NSError *RPSpeechError(NSString *s){return [NSError errorWithDomain:@"Rea
  NSString *config=[NSString stringWithFormat:@"X-Timestamp:%@\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{\"context\":{\"synthesis\":{\"audio\":{\"metadataoptions\":{\"sentenceBoundaryEnabled\":\"false\",\"wordBoundaryEnabled\":\"false\"},\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}",stamp];
  NSString *ssml=[NSString stringWithFormat:@"<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='%@'><voice name='%@'><prosody rate='%+ld%%' pitch='+0Hz' volume='+0%%'>%@</prosody></voice></speak>",RPXMLEscape(self.locale),RPXMLEscape(self.voice),(long)self.rate,RPXMLEscape(self.text)];
  NSString *message=[NSString stringWithFormat:@"X-RequestId:%@\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:%@\r\nPath:ssml\r\n\r\n%@",[[NSUUID UUID].UUIDString stringByReplacingOccurrencesOfString:@"-" withString:@""],stamp,ssml];
- NSError *error=nil;if(![socket sendString:config error:&error]||![socket sendString:message error:&error])[self finish:nil error:error?:RPSpeechError(@"语音发送失败。")];
+ NSError *error=nil;if(![socket sendString:config error:&error]||![socket sendString:message error:&error]){error=error?:RPSpeechError(@"语音发送失败。");[self connectionFailed:error retryable:RPTransientSpeechError(error)];}
 }
 -(void)webSocket:(SRWebSocket*)socket didReceiveMessageWithData:(NSData*)frame{
  if(socket!=self.socket)return;const uint8_t *p=frame.bytes;
@@ -66,8 +105,12 @@ static NSError *RPSpeechError(NSString *s){return [NSError errorWithDomain:@"Rea
  if(socket!=self.socket)return;NSString *header=[[message componentsSeparatedByString:@"\r\n\r\n"]firstObject];
  if([[header componentsSeparatedByString:@"\r\n"]containsObject:@"Path:turn.end"]){NSData *audio=[self.audio copy];[self finish:audio error:audio.length?nil:RPSpeechError(@"微软未返回音频，可尝试系统语音。")];}
 }
--(void)webSocket:(SRWebSocket*)socket didFailWithError:(NSError*)error{if(socket==self.socket)[self finish:nil error:error];}
--(void)webSocket:(SRWebSocket*)socket didCloseWithCode:(NSInteger)code reason:(NSString*)reason wasClean:(BOOL)clean{if(socket==self.socket)[self finish:nil error:RPSpeechError(reason?:@"微软语音连接提前关闭。")];}
+-(void)webSocket:(SRWebSocket*)socket didFailWithError:(NSError*)error{if(socket==self.socket)[self connectionFailed:error retryable:RPTransientSpeechError(error)];}
+-(void)webSocket:(SRWebSocket*)socket didCloseWithCode:(NSInteger)code reason:(NSString*)reason wasClean:(BOOL)clean{
+ if(socket!=self.socket)return;
+ BOOL retryable=code==1000||code==1001||code==1005||code==1006||code==1011||code==1012||code==1013;
+ [self connectionFailed:RPSpeechError(reason?:@"微软语音连接提前关闭。") retryable:retryable];
+}
 @end
 #if TARGET_OS_IPHONE
 @interface RPSpeech()
