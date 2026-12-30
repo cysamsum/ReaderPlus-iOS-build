@@ -23,6 +23,25 @@ NSString *RPXMLEscape(NSString *text){
  for(NSArray *p in @[@[@"&",@"&amp;"],@[@"<",@"&lt;"],@[@">",@"&gt;"],@[@"\"",@"&quot;"],@[@"'",@"&apos;"]])[s replaceOccurrencesOfString:p[0] withString:p[1] options:0 range:NSMakeRange(0,s.length)];return s;
 }
 static NSError *RPSpeechError(NSString *s){return [NSError errorWithDomain:@"ReaderPlusSpeech" code:1 userInfo:@{NSLocalizedDescriptionKey:s}];}
+BOOL RPIsRecoverableSpeechError(NSError *error){return [error.domain isEqual:@"ReaderPlusSpeech"]&&error.code==2;}
+static void RPRecordConnectionFailure(NSError *error,NSString *phase,NSUInteger attempt,NSUInteger bytes){
+ // Keep a small local support log. Never store book text, URLs, headers or tokens.
+ NSString *directory=[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES).firstObject stringByAppendingPathComponent:@"Diagnostics"];
+ if(!directory)return;
+ [[NSFileManager defaultManager]createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
+ NSString *path=[directory stringByAppendingPathComponent:@"speech-connection.json"];
+ NSData *previous=[NSData dataWithContentsOfFile:path];id decoded=previous?[NSJSONSerialization JSONObjectWithData:previous options:NSJSONReadingMutableContainers error:nil]:nil;
+ NSMutableArray *records=[decoded isKindOfClass:[NSMutableArray class]]?decoded:[NSMutableArray array];
+ while(records.count>=128)[records removeObjectAtIndex:0];
+ NSMutableArray *chain=[NSMutableArray array];
+ for(NSUInteger depth=0;error&&depth<5;depth++,error=error.userInfo[NSUnderlyingErrorKey]){
+  NSMutableDictionary *item=[@{@"domain":error.domain?:@"",@"code":@(error.code)}mutableCopy];
+  if(error.userInfo[SRHTTPResponseErrorKey])item[@"httpStatus"]=error.userInfo[SRHTTPResponseErrorKey];
+  [chain addObject:item];
+ }
+ [records addObject:@{@"timestamp":@([NSDate date].timeIntervalSince1970),@"phase":phase?:@"connecting",@"attempt":@(attempt),@"partialAudioBytes":@(bytes),@"errors":chain}];
+ NSData *data=[NSJSONSerialization dataWithJSONObject:records options:0 error:nil];[data writeToFile:path atomically:YES];
+}
 static BOOL RPTransientSpeechError(NSError *error){
  // SocketRocket can wrap a stream/POSIX error. Never retry certificate,
  // authentication, malformed-response or other permanent failures.
@@ -45,6 +64,7 @@ static BOOL RPTransientSpeechError(NSError *error){
 @property(nonatomic,copy)NSString *text,*voice,*locale;
 @property(nonatomic)NSInteger rate;
 @property(nonatomic)NSUInteger attempt;
+@property(nonatomic,copy)NSString *phase;
 @property(nonatomic,copy)void(^completion)(NSData*,NSError*);
 @end
 @implementation ReaderPlusSpeechConnection
@@ -57,6 +77,7 @@ static BOOL RPTransientSpeechError(NSError *error){
 -(void)beginAttempt{
  if(!self.completion)return;
  self.attempt++;
+ self.phase=@"connecting";
  requestCount++;
  self.audio=[NSMutableData data];
  char gec[82];rp_gec_v2((int64_t)[NSDate date].timeIntervalSince1970,gec);
@@ -72,6 +93,7 @@ static BOOL RPTransientSpeechError(NSError *error){
 -(void)retry:(NSTimer*)timer{if(timer!=self.timer||!self.completion)return;self.timer=nil;[self beginAttempt];}
 -(void)connectionFailed:(NSError*)error retryable:(BOOL)retryable{
  if(!self.completion)return;
+ RPRecordConnectionFailure(error,self.phase,self.attempt,self.audio.length);
  [self closeAttempt];
  if(retryable&&self.attempt<3){
   // Retry the same paragraph from scratch; partial MP3 data must never be
@@ -86,6 +108,7 @@ static BOOL RPTransientSpeechError(NSError *error){
 -(void)finish:(NSData*)audio error:(NSError*)error{void(^done)(NSData*,NSError*)=self.completion;[self cancel];if(done)done(audio,error);}
 -(void)webSocketDidOpen:(SRWebSocket*)socket{
  if(socket!=self.socket)return;
+ self.phase=@"synthesizing";
  NSDateFormatter *formatter=[NSDateFormatter new];formatter.locale=[NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];formatter.timeZone=[NSTimeZone timeZoneForSecondsFromGMT:0];formatter.dateFormat=@"EEE MMM dd yyyy HH:mm:ss 'GMT+0000 (Coordinated Universal Time)'";
  NSString *stamp=[formatter stringFromDate:[NSDate date]];
  NSString *config=[NSString stringWithFormat:@"X-Timestamp:%@\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{\"context\":{\"synthesis\":{\"audio\":{\"metadataoptions\":{\"sentenceBoundaryEnabled\":\"false\",\"wordBoundaryEnabled\":\"false\"},\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}",stamp];
@@ -95,6 +118,7 @@ static BOOL RPTransientSpeechError(NSError *error){
 }
 -(void)webSocket:(SRWebSocket*)socket didReceiveMessageWithData:(NSData*)frame{
  if(socket!=self.socket)return;const uint8_t *p=frame.bytes;
+ self.phase=@"receivingAudio";
  if(frame.length<2){[self finish:nil error:RPSpeechError(@"语音帧损坏。")];return;}NSUInteger header=((NSUInteger)p[0]<<8)|p[1];
  if(header>frame.length-2){[self finish:nil error:RPSpeechError(@"语音帧长度无效。")];return;}
  NSString *s=[[NSString alloc]initWithBytes:p+2 length:header encoding:NSUTF8StringEncoding];
@@ -140,6 +164,7 @@ static BOOL RPTransientSpeechError(NSError *error){
 -(void)interrupted:(NSNotification*)n{if([n.userInfo[AVAudioSessionInterruptionTypeKey]integerValue]==AVAudioSessionInterruptionTypeBegan){if(self.loading)[self stop];else if(self.active&&!self.paused)[self pauseOrResume];}}
 -(void)route:(NSNotification*)n{if([n.userInfo[AVAudioSessionRouteChangeReasonKey]integerValue]==AVAudioSessionRouteChangeReasonOldDeviceUnavailable){if(self.loading)[self stop];else if(self.active&&!self.paused)[self pauseOrResume];}}
 -(void)notify{if(self.changed)self.changed();}
+-(BOOL)reconnecting{return self.loading&&self.pipeline.currentSegment.recovering;}
 -(void)stop{
  self.generation++;self.pipeline.changed=nil;[self.pipeline cancel];self.pipeline=nil;
  [self.player stop];self.player=nil;[self.preparedPlayer stop];self.preparedPlayer=nil;

@@ -15,6 +15,12 @@
 -(void)finish:(NSData*)audio error:(NSError*)error{void(^done)(NSData*,NSError*)=self.completion;self.completion=nil;if(done)done(audio,error);}
 @end
 
+@interface ReaderPlusFastRecoveryPipeline:ReaderPlusAudioPipeline
+@end
+@implementation ReaderPlusFastRecoveryPipeline
+-(NSTimeInterval)recoveryDelayForFailureCount:(NSUInteger)count{return .01;}
+@end
+
 static NSDictionary *testDocument(NSArray *first,NSArray *second){return @{@"sections":@[@{@"paragraphs":first},@{@"paragraphs":@[]},@{@"paragraphs":second}]};}
 static ReaderPlusAudioPipeline *pipeline(NSDictionary *document,NSString *voice,BOOL online,NSMutableArray *requests){
  return [[ReaderPlusAudioPipeline alloc]initWithDocument:document section:0 paragraph:0 voice:voice rate:20 allowNetwork:online requestFactory:^id<ReaderPlusAudioRequest>(void){ReaderPlusFakeAudioRequest *r=[ReaderPlusFakeAudioRequest new];[requests addObject:r];return r;}];
@@ -24,6 +30,26 @@ void ReaderPlusRunPipelineTests(void){
  NSString *unique=[NSUUID UUID].UUIDString;
  NSArray *texts=@[[unique stringByAppendingString:@"-0"],[unique stringByAppendingString:@"-1"],[unique stringByAppendingString:@"-2"],[unique stringByAppendingString:@"-3"]];
  NSData *audio=[NSMutableData dataWithLength:256];NSMutableArray *requests=[NSMutableArray array];
+ // A persistent transient outage must recover without a manual Play or seek.
+ NSString *recoveryText=[unique stringByAppendingString:@"-recovery"];
+ ReaderPlusAudioPipeline *recovering=[[ReaderPlusFastRecoveryPipeline alloc]initWithDocument:testDocument(@[recoveryText],@[]) section:0 paragraph:0 voice:@"recovery-test" rate:20 allowNetwork:YES requestFactory:^id<ReaderPlusAudioRequest>(void){ReaderPlusFakeAudioRequest *r=[ReaderPlusFakeAudioRequest new];[requests addObject:r];return r;}];
+ [recovering start];NSError *outage=[NSError errorWithDomain:@"ReaderPlusSpeech" code:2 userInfo:nil];
+ [(ReaderPlusFakeAudioRequest*)requests.lastObject finish:nil error:outage];
+ NSCAssert(recovering.currentSegment.recovering&&!recovering.currentSegment.error&&requests.count==1,@"Extended outage waits on the same paragraph without a fatal playback error");
+ drain();NSCAssert(requests.count==2&&recovering.currentSegment.paragraph==0,@"Cooldown resumes the same paragraph automatically");
+ [(ReaderPlusFakeAudioRequest*)requests.lastObject finish:nil error:outage];drain();
+ NSCAssert(requests.count==3&&recovering.currentSegment.recovering,@"Persistent outage retries at the pipeline level beyond the connection budget");
+ [(ReaderPlusFakeAudioRequest*)requests.lastObject finish:audio error:nil];
+ NSCAssert(recovering.currentSegment.audio&&!recovering.currentSegment.recovering&&!recovering.currentSegment.error,@"A later success clears waiting state and supplies audio");[recovering cancel];
+ [requests removeAllObjects];
+ recovering=[[ReaderPlusFastRecoveryPipeline alloc]initWithDocument:testDocument(@[[unique stringByAppendingString:@"-cancel-recovery"]],@[]) section:0 paragraph:0 voice:@"recovery-test" rate:20 allowNetwork:YES requestFactory:^id<ReaderPlusAudioRequest>(void){ReaderPlusFakeAudioRequest *r=[ReaderPlusFakeAudioRequest new];[requests addObject:r];return r;}];
+ [recovering start];[(ReaderPlusFakeAudioRequest*)requests.lastObject finish:nil error:outage];[recovering cancel];drain();
+ NSCAssert(requests.count==1&&!recovering.currentSegment,@"Stopping during recovery cancels the cooldown without new requests");
+ [recovering start];drain();NSCAssert(requests.count==2,@"Restart has no old recovery timer");
+ NSError *denied=[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorServerCertificateUntrusted userInfo:nil];
+ [(ReaderPlusFakeAudioRequest*)requests.lastObject finish:nil error:denied];drain();
+ NSCAssert(recovering.currentSegment.error==denied&&!recovering.currentSegment.recovering&&requests.count==2,@"Certificate and other permanent failures stay visible and never enter recovery");[recovering cancel];
+ [requests removeAllObjects];
  ReaderPlusAudioPipeline *p=pipeline(testDocument(@[texts[0],texts[1]],@[texts[2],texts[3]]),@"pipeline-test-voice",YES,requests);
  [p start];NSCAssert(p.bufferedCount==3&&p.inFlightCount==2&&requests.count==2,@"Prepare current and next concurrently, bounded to two requests and three segments");
  ReaderPlusFakeAudioRequest *first=requests[0],*second=requests[1];

@@ -8,6 +8,9 @@
 @property(nonatomic,strong,readwrite)NSData *audio;
 @property(nonatomic,strong,readwrite)NSError *error;
 @property(nonatomic,strong)id<ReaderPlusAudioRequest> request;
+@property(nonatomic,readwrite)BOOL recovering;
+@property(nonatomic)NSUInteger recoveryFailures;
+@property(nonatomic,strong)NSDate *retryAfter;
 @end
 @implementation ReaderPlusAudioSegment
 @end
@@ -21,6 +24,7 @@
 @property(nonatomic)NSUInteger generation;
 @property(nonatomic,readwrite)NSUInteger networkRequestCount;
 @property(nonatomic,copy)id<ReaderPlusAudioRequest>(^requestFactory)(void);
+@property(nonatomic,strong)NSTimer *recoveryTimer;
 @end
 
 @implementation ReaderPlusAudioPipeline
@@ -35,6 +39,15 @@
  return self;
 }
 -(void)dealloc{for(ReaderPlusAudioSegment *segment in self.queue)[segment.request cancel];}
+-(NSTimeInterval)recoveryDelayForFailureCount:(NSUInteger)count{return count==1?15:count==2?30:60;}
+-(void)scheduleRecovery{
+ [self.recoveryTimer invalidate];self.recoveryTimer=nil;
+ if(!self.active)return;
+ NSDate *earliest=nil;
+ for(ReaderPlusAudioSegment *segment in self.queue)if(segment.retryAfter&&(!earliest||[segment.retryAfter compare:earliest]==NSOrderedAscending))earliest=segment.retryAfter;
+ if(earliest)self.recoveryTimer=[NSTimer scheduledTimerWithTimeInterval:MAX(.01,earliest.timeIntervalSinceNow) target:self selector:@selector(recover:) userInfo:nil repeats:NO];
+}
+-(void)recover:(NSTimer*)timer{if(timer!=self.recoveryTimer||!self.active)return;self.recoveryTimer=nil;[self pump];}
 -(ReaderPlusAudioSegment*)currentSegment{return self.queue.firstObject;}
 -(ReaderPlusAudioSegment*)nextSegment{return self.queue.count>1?self.queue[1]:nil;}
 -(NSUInteger)bufferedCount{return self.queue.count;}
@@ -60,7 +73,9 @@
  self.pumping=YES;
  for(ReaderPlusAudioSegment *segment in [self.queue copy]){
   if(segment.audio||segment.error||segment.request)continue;
-  segment.audio=RPCachedAudio(segment.text,self.voice,self.rate);if(segment.audio)continue;
+  if(segment.retryAfter.timeIntervalSinceNow>0)continue;
+  segment.retryAfter=nil;
+  segment.audio=RPCachedAudio(segment.text,self.voice,self.rate);if(segment.audio){segment.recovering=NO;continue;}
   if(!self.allowNetwork){segment.error=[NSError errorWithDomain:@"ReaderPlusSpeech" code:1 userInfo:@{NSLocalizedDescriptionKey:@"此段尚未下载。请联网下载全书离线音频并保持相同音色、语速，或允许在线朗读。"}];continue;}
   if(self.inFlightCount>=2)continue;
   BOOL duplicate=NO;for(ReaderPlusAudioSegment *other in self.queue)if(other.request&&[other.text isEqual:segment.text]){duplicate=YES;break;}
@@ -75,13 +90,19 @@
     segment.request=nil;NSError *result=error;
     if(!result&&!audio.length)result=[NSError errorWithDomain:@"ReaderPlusSpeech" code:1 userInfo:@{NSLocalizedDescriptionKey:@"语音服务未返回音频。"}];
     if(!result&&!RPStoreAudio(audio,segment.text,s.voice,s.rate,&result)&&!result)result=[NSError errorWithDomain:@"ReaderPlusSpeech" code:1 userInfo:@{NSLocalizedDescriptionKey:@"无法保存朗读音频。"}];
-    segment.audio=result?nil:audio;segment.error=result;
+    if(RPIsRecoverableSpeechError(result)&&s.allowNetwork){
+     // An extended outage is a waiting state, not a failed playback session.
+     // Keep the same paragraph and buffered audio; retry slowly until stopped.
+     segment.recovering=YES;segment.recoveryFailures++;
+     segment.retryAfter=[NSDate dateWithTimeIntervalSinceNow:[s recoveryDelayForFailureCount:segment.recoveryFailures]];
+     segment.audio=nil;segment.error=nil;
+    }else{segment.audio=result?nil:audio;segment.error=result;segment.recovering=NO;segment.retryAfter=nil;}
     [s pump];[s notify];
    };
    if([NSThread isMainThread])deliver();else dispatch_async(dispatch_get_main_queue(),deliver);
   }];
  }
- self.pumping=NO;[self notify];
+ self.pumping=NO;[self scheduleRecovery];[self notify];
 }
 -(void)start{
  [self cancel];self.active=YES;self.networkRequestCount=0;self.cursorSection=self.startSection;self.cursorParagraph=self.startParagraph;
@@ -94,6 +115,7 @@
 }
 -(void)cancel{
  self.active=NO;self.generation++;self.notificationPending=NO;
+ [self.recoveryTimer invalidate];self.recoveryTimer=nil;
  for(ReaderPlusAudioSegment *segment in self.queue){[segment.request cancel];segment.request=nil;}
  [self.queue removeAllObjects];
 }

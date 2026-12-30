@@ -10,6 +10,7 @@
 @property(nonatomic,copy,readonly)NSString *text;
 @property(nonatomic,strong,readonly)NSData *audio;
 @property(nonatomic,strong,readonly)NSError *error;
+@property(nonatomic,readonly)BOOL recovering;
 @end
 
 // Owns only the current paragraph and two lookahead paragraphs, in book order.

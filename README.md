@@ -1,8 +1,8 @@
 # 拾页 Reader+ — iOS 9 兼容版
 
-## 修复源码：1.2.4（build 10）
+## 已安装修复版：1.2.4（build 10）
 
-新增朗读连接重置后的有限重试、部分音频隔离、取消与迟到回调保护。构建和设备验证待完成，详见 [连接重置修复](docs/CONNECTION_RESET_1.2.4.md)。
+新增朗读连接重置后的有限重试、部分音频隔离、取消与迟到回调保护。双架构编译、核心断线回归及在线合成通过；已覆盖安装到 iPad mini 第一代 / iOS 9.3.5，15 个书库与进度文件哈希一致。连续朗读待确认，云端模拟器界面回归未完成，详见 [连接重置修复](docs/CONNECTION_RESET_1.2.4.md)。
 
 ## 已交付版本：1.2.3（build 9）
 
@@ -52,7 +52,7 @@ python3 scripts/build_compat.py
 python3 scripts/build_compat.py --simulator
 bash scripts/compat_tests.sh
 bash scripts/compat_simulator.sh
-python3 scripts/verify_compat_ipa.py dist/ReaderPlus-1.2.3-iOS9-26.1-unsigned.ipa
+python3 scripts/verify_compat_ipa.py dist/ReaderPlus-1.2.4-iOS9-26.1-unsigned.ipa
 ```
 
 设备包为 armv7 + arm64，按 iOS 9.0 最低系统编译；使用固定 Theos SDK 提交 `0222fd5413cf4b9af096f37b4621afa2688572f7` 的 iOS 9.3 头文件、12.4 设备链接桩及 Xcode 16.4 classic linker。当前模拟器回归目标为 iOS 26.1，不能将最低系统声明视作所有旧版本真机已通过。
